@@ -274,7 +274,8 @@ def test_load_replays_a_history_longer_than_the_output_queue(peers, tmp_path):
             f.write(json.dumps({"kind": "assistant", "text": f"answer {n}"}) + "\n")
     resumed = peers()
     resumed.initialize()
-    assert resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}) == {}
+    loaded = resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+    assert [option["id"] for option in loaded["configOptions"]] == ["model"]   # this fork's model picker
     asked = [u["content"]["text"] for u in updates(resumed, "user_message_chunk")]
     answered = [u["content"]["text"] for u in updates(resumed, "agent_message_chunk")]
     assert asked == [f"question {n}" for n in range(turns)]
@@ -525,3 +526,51 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+
+def test_model_config_option_lists_switches_and_reloads(peers, tmp_path):
+    srv = FakeResponses([[say("Done")]])
+    config = {"api_base": srv.url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
+              "model": "offline", "session_titles": "off"}
+    # ACP sessions use the "current" connection; a saved model list means the picker needs no discovery round trip.
+    session.write_settings({**config, "connections": {"current": {"config": dict(config),
+                                                                "models": ["offline", "second-model"]}}})
+    try:
+        peer = peers()
+        peer.initialize()
+        opened = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        option, = opened["configOptions"]
+        assert (option["id"], option["category"], option["type"]) == ("model", "model", "select")
+        assert option["currentValue"] == "offline"
+        assert [entry["value"] for entry in option["options"]] == ["offline", "second-model"]
+        assert [entry["name"] for entry in option["options"]] == ["offline", "second-model"]
+        sid = opened["sessionId"]
+        refused = peer.response(peer.send("session/set_config_option",
+                                          {"sessionId": sid, "configId": "model", "value": "not-a-model"}))
+        assert refused["error"]["code"] == -32602
+        wrong = peer.response(peer.send("session/set_config_option",
+                                        {"sessionId": sid, "configId": "effort", "value": "high"}))
+        assert wrong["error"]["code"] == -32602
+        unknown = peer.response(peer.send("session/set_config_option",
+                                          {"sessionId": "no-such-session", "configId": "model", "value": "offline"}))
+        assert unknown["error"]["code"] == -32602
+        switched = peer.request("session/set_config_option", {"sessionId": sid, "configId": "model",
+                                                              "value": {"type": "value_id", "value": "second-model"}})
+        assert switched["configOptions"][0]["currentValue"] == "second-model"
+        assert json.loads((session.sessions_dir() / sid / "config.json").read_text())["model"] == "second-model"
+        assert peer.response(peer.prompt(sid, "hello"))["result"]["stopReason"] == "end_turn"
+        peer.close()
+        resumed = peers()
+        resumed.initialize()
+        loaded = resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert loaded["configOptions"][0]["currentValue"] == "second-model"
+    finally:
+        srv.close()
+
+
+def test_model_config_option_offers_the_configured_model_when_the_service_cannot_list(tmp_path, monkeypatch):
+    from freehand import acp
+    monkeypatch.setattr(acp.ui, "offered_models", lambda cfg: (_ for _ in ()).throw(OSError("offline")))
+    option, = acp.model_options({"model": "auto-router"})
+    assert option["currentValue"] == "auto-router"
+    assert [entry["value"] for entry in option["options"]] == ["auto-router"]
