@@ -17,10 +17,24 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import __version__, acp_mcp, control, mcp, session
+from freehand import __version__, acp_mcp, control, mcp, session, ui
 from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
+MODEL_OPTION = "model"
+
+
+def model_options(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """The connection's models as one ACP select option, the configured model first so it can always be chosen."""
+    current = str(config.get("model") or "")
+    try:
+        offered = [name for name in ui.offered_models(config) if isinstance(name, str) and name]
+    except Exception:               # the picker still opens when the service cannot list its models
+        offered = []
+    if current and current not in offered:
+        offered.insert(0, current)
+    return [{"id": MODEL_OPTION, "name": "Model", "category": MODEL_OPTION, "type": "select",
+             "currentValue": current, "options": [{"value": name, "name": name} for name in offered]}]
 
 
 class RpcError(Exception):
@@ -299,6 +313,8 @@ class Server:
             raise RpcError(-32600, "Initialize the connection first.")
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
+        if method == "session/set_config_option":
+            return self.set_config_option(params)
         if method not in ("session/prompt", "session/cancel"):
             raise RpcError(-32601, "Method not found")
         sid = string(params, "sessionId")
@@ -310,6 +326,31 @@ class Server:
         else:
             conv.prompt(rid, params.get("prompt"), self.finish)
         return {}
+
+    def options(self, conv: Conversation) -> list[dict[str, Any]]:
+        """The model picker now, including a model chosen while the turn runs (it applies when the turn ends)."""
+        config = conv.ctl.agent.cfg
+        pending = conv.ctl.pending.get(MODEL_OPTION)
+        return model_options({**config, "model": pending or config.get("model")})
+
+    def set_config_option(self, params: dict[str, Any]) -> dict[str, Any]:
+        conv = self.sessions.get(string(params, "sessionId"))
+        if conv is None:
+            raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
+        if string(params, "configId") != MODEL_OPTION:
+            raise RpcError(-32602, "Unknown config option; only the model can be set.")
+        value = params.get("value")
+        if isinstance(value, dict):                    # {"type": "value_id", "value": "..."}
+            value = value.get("value")
+        if not isinstance(value, str) or not value:
+            raise RpcError(-32602, "value must be a model name.")
+        if value not in [entry["value"] for entry in self.options(conv)[0]["options"]]:
+            raise RpcError(-32602, f"{value} is not a model this connection offers.")
+        try:
+            conv.ctl.configure(MODEL_OPTION, value)
+        except control.ControlError as exc:
+            raise RpcError(-32000, str(exc) or "The model cannot be set now.") from None
+        return {"configOptions": self.options(conv)}
 
     def open(self, params: dict[str, Any], *, load: bool) -> dict[str, Any]:
         if len(self.sessions) >= 64 and (not load or params.get("sessionId") not in self.sessions):
@@ -361,7 +402,10 @@ class Server:
                 ctl.suggestions.cancel()
             broker.close()
             raise
-        return {} if load else {"sessionId": directory.name}
+        reply: dict[str, Any] = {"configOptions": self.options(conv)}
+        if not load:
+            reply["sessionId"] = directory.name
+        return reply
 
     def close(self) -> None:
         for conv in self.sessions.values():
