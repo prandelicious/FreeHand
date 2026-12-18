@@ -455,6 +455,44 @@ def test_two_bash_calls_in_one_response_run_concurrently(tmp_path):
     assert meta(h)["bash_calls"] == 2
 
 
+def test_a_finishing_call_failing_in_a_parallel_batch_does_not_abandon_siblings(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command='rm -f "$FREEHAND_SESSION/log/outputs/t001_c1.txt"; echo one'),
+         call("bash", 2, command="echo two")],
+        [say("ok")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    outs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+    assert len(outs) == 2
+    assert outs[0].startswith("bash: the tool call failed (FileNotFoundError")
+    assert "two" in outs[1] and "[exit 0" in outs[1]
+    assert meta(h)["bash_calls"] == 1
+
+
+def test_parallel_results_stay_in_call_order_when_the_second_call_finishes_first(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="sleep 1.2; echo slow-one"),
+         call("bash", 2, command="echo fast-two; exit 3")],
+        [say("ok")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url)
+        start = time.monotonic()
+        assert load_runtime(h).Agent(h).run() == 0
+        elapsed = time.monotonic() - start
+    finally:
+        srv.close()
+    assert elapsed < 2.2
+    outs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+    assert len(outs) == 2
+    assert "slow-one" in outs[0] and "fast-two" not in outs[0]
+    assert "fast-two" in outs[1] and "[exit 3" in outs[1] and "slow-one" not in outs[1]
+
+
 def test_parallel_tool_calls_false_runs_them_one_after_another(tmp_path):
     srv = FakeResponses([
         [call("bash", 1, command="sleep 1.5; echo one"), call("bash", 2, command="sleep 1.5; echo two")],

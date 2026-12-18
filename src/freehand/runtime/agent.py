@@ -1917,7 +1917,13 @@ class Agent:
         for r in parsed:
             if r["result"] is None:
                 if r["k"] in finished:
-                    r["result"] = self._bash_finish(jobs[r["k"]], *finished[r["k"]])
+                    try:
+                        r["result"] = self._bash_finish(jobs[r["k"]], *finished[r["k"]])
+                    except Cancelled:
+                        raise
+                    except Exception as exc:  # noqa: BLE001  -- one failed finish must not abandon its siblings
+                        r["result"] = f"{r['name']}: the tool call failed ({exc.__class__.__name__}: {exc})"
+                        self.journal("tool_error", tool=r["name"], error=r["result"][:3000])
                 else:
                     r["result"] = f"unknown tool {r['name']}"
             self.items.append(self.provider.tool_result(r["call"].get("call_id"), r["result"]))
