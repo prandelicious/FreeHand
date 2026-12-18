@@ -935,7 +935,7 @@ function endTool(tool, data) {
   tool.box.open = data.ok === false;
 }
 
-// Tool events name their call; calls without one (older replays) share the empty slot as before.
+// Tool events name their call; calls without one (older journals) share the empty slot as before.
 const toolKey = (ev) => ev.call_id == null ? "" : String(ev.call_id);
 
 function openTool(key, name, args) {
@@ -947,8 +947,8 @@ function openTool(key, name, args) {
 }
 
 function closeTool(key, ev) {
-  // A tool replayed from history has no call id; the live end that follows names the call it is for.
-  const tool = view.tools[key] || view.tools[""] || (ev.call_id == null ? view.tool : null);
+  // A live event with a real call id closes only its own box; older replays without one share the empty slot.
+  const tool = ev.call_id == null ? (view.tools[""] || view.tool) : view.tools[key];
   if (!tool) return;
   endTool(tool, ev);
   delete view.tools[tool.key];
@@ -1914,7 +1914,7 @@ function showEvent(ev) {
     }
     case "tool_output": {
       const key = toolKey(ev);
-      const tool = view.tools[key] || view.tools[""] || (ev.call_id == null ? view.tool : null);
+      const tool = ev.call_id == null ? (view.tools[""] || view.tool) : view.tools[key];
       if (tool) {
         const output = tool.output;
         const follow = output.scrollHeight - output.clientHeight - output.scrollTop < 24;
@@ -2114,12 +2114,16 @@ function replay(history, busy, root) {
   Object.assign(view, { replayRoot: root, replaying: true, retry: null, callNodes: new Set(), text: null,
     tool: null, tools: {}, group: null, editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
     sent: [], asked: null, clock: 0 });
-  const last = history.at(-1);
-  const running = busy && last?.type === "tool" && !last.done;   // opened mid-turn: this command is still going
+  const trailing = [];
+  if (busy) {
+    for (let i = history.length - 1; i >= 0 && history[i].type === "tool" && !history[i].done; i--) {
+      trailing.unshift(history[i]);
+    }
+  }
   try {
-    for (const ev of running ? history.slice(0, -1) : history) show(ev);
+    for (const ev of history.slice(0, history.length - trailing.length)) show(ev);
     closeBlocks();
-    if (running) openTool(toolKey(last), last.name, last.args);
+    for (const entry of trailing) openTool(toolKey(entry), entry.name, entry.args);
     if (!busy) { endGroup(); foldTurn(); }
   } finally {
     view.replaying = false;

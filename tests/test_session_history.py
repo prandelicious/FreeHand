@@ -3,7 +3,8 @@ import json
 from pathlib import Path
 
 import test_server
-from freehand import control, session
+from fakes import FakeResponses, call, load_runtime, make_session, say
+from freehand import control, export, session
 
 client = test_server.client
 
@@ -71,6 +72,25 @@ def test_history_windows_match_full_replay_and_extend_the_cached_index(client, t
     journal = d / 'log' / 'journal.jsonl'
     journal.write_text(json.dumps(dict(kind='user', text='New file')) + '\n')
     assert client.request(url)[1]['history'] == control.history(d)
+
+
+def test_history_and_timeline_pair_parallel_tool_calls_by_call_id(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="echo first-output"), call("bash", 2, command="echo second-output")],
+        [say("ok")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    tools = [e for e in control.history(h) if e["type"] == "tool"]
+    assert len(tools) == 2 and all(e["done"] for e in tools)
+    assert "first-output" in tools[0]["output"] and "second-output" not in tools[0]["output"]
+    assert "second-output" in tools[1]["output"] and "first-output" not in tools[1]["output"]
+    assert [t["call_id"] for t in tools] == ["call_bash_1", "call_bash_2"]
+    timeline = [e for e in export.timeline(h) if e["kind"] == "bash"]
+    assert [e.get("call_id") for e in timeline] == ["call_bash_1", "call_bash_2"]
 
 
 def test_only_visible_tool_outputs_are_read(client, tmp_path, monkeypatch):

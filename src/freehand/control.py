@@ -246,6 +246,8 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
                      "at": r.get("ts")}
+            if e.get("call_id") is not None:
+                entry["call_id"] = e["call_id"]
             if k == "bash" and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
                 ok = r.get("exit_code") == 0 and not r.get("killed")
@@ -604,7 +606,10 @@ class Controller:
         outfile = Path(path)
         stop = threading.Event()
         with self.lock:
+            old = self.tails.get(call_id)
             self.tails[call_id] = stop
+        if old is not None:
+            old.set()
 
         def read() -> None:
             sent, skipped, pos = 0, False, 0
@@ -623,7 +628,7 @@ class Controller:
                     text, skipped = text.split("\n", 1)[1], True
                 elif not skipped:
                     text = ""
-                if text and not done:
+                if text and not done and not stop.is_set():
                     sent += len(text)
                     self.emit({"type": "tool_output", "call_id": call_id, "delta": text})
                 if done:

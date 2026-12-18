@@ -1866,7 +1866,8 @@ class Agent:
 
     def _start_tool_event(self, r: dict[str, Any]) -> None:
         self.meta["tool_calls"] += 1
-        self.journal("tool_call", tool=r["name"], args=json.dumps(r["args"], ensure_ascii=False))
+        self.journal("tool_call", tool=r["name"], args=json.dumps(r["args"], ensure_ascii=False),
+                     call_id=r["call_id"])
         # output: where a bash command's output is being written, for a display to show it as it comes
         self.observe("tool_start", call_id=r["call_id"], name=r["name"], args=r["args"],
                      output=str(self.out_path(r["k"])) if r["result"] is None and r["name"] == "bash" else None)

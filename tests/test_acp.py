@@ -187,6 +187,30 @@ def test_parallel_bash_calls_keep_their_tool_updates_apart(peers, tmp_path):
                                                                 command_two: "beta-only"}
 
 
+def test_cancel_parallel_batch_fails_every_open_tool_call(peers, tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="sleep 20; touch should-not-exist-one"),
+                          call("bash", 2, command="sleep 20; touch should-not-exist-two")],
+                         [say("ok")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "run both")
+        peer.until(lambda m: len(updates(peer, "tool_call")) >= 2)
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
+    finally:
+        srv.close()
+    ids = {s["toolCallId"] for s in updates(peer, "tool_call")}
+    assert len(ids) == 2
+    failed = {u["toolCallId"] for u in updates(peer, "tool_call_update") if u.get("status") == "failed"}
+    assert ids <= failed
+    assert not [u for u in updates(peer, "tool_call_update") if u.get("status") == "completed"]
+    assert not (tmp_path / "should-not-exist-one").exists()
+    assert not (tmp_path / "should-not-exist-two").exists()
+
+
 def test_cancel_running_command_and_continue(peers, tmp_path):
     command = "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist"
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Again")]])
