@@ -153,6 +153,40 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
         srv.close()
 
 
+def test_parallel_bash_calls_keep_their_tool_updates_apart(peers, tmp_path):
+    command_one, command_two = "printf alpha-only; sleep 1.5", "printf beta-only; sleep 1.5"
+    srv = FakeResponses([[call("bash", 1, command=command_one), call("bash", 2, command=command_two)],
+                         [say("Both done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "run both"))["result"] == {"stopReason": "end_turn"}
+    finally:
+        srv.close()
+    starts = updates(peer, "tool_call")
+    assert len(starts) == 2
+    ids = [s["toolCallId"] for s in starts]
+    assert len(set(ids)) == 2 and all(s["status"] == "in_progress" for s in starts)
+    command = {s["toolCallId"]: s["rawInput"]["command"] for s in starts}
+    settled, streamed = {}, {"alpha": False, "beta": False}
+    for u in updates(peer, "tool_call_update"):
+        text = "".join(c.get("content", {}).get("text", "") for c in u.get("content", []) if isinstance(c, dict))
+        if command[u["toolCallId"]] == command_one:
+            assert "beta-only" not in text
+            streamed["alpha"] = streamed["alpha"] or "alpha-only" in text
+        else:
+            assert "alpha-only" not in text
+            streamed["beta"] = streamed["beta"] or "beta-only" in text
+        if u["status"] == "completed":
+            settled[u["toolCallId"]] = text
+    assert streamed == {"alpha": True, "beta": True}
+    assert set(settled) == set(ids)
+    assert {command[k]: text for k, text in settled.items()} == {command_one: "alpha-only",
+                                                                command_two: "beta-only"}
+
+
 def test_cancel_running_command_and_continue(peers, tmp_path):
     command = "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist"
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Again")]])

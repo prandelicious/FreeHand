@@ -139,6 +139,37 @@ def test_a_session_is_created_run_and_read_back_through_the_api(tmp_path, client
     assert records[0]["text"] == "make a file" and records[0]["items"] == 0      # what Esc Esc goes back to
 
 
+def test_two_parallel_commands_stream_under_their_own_call_ids(tmp_path):
+    from freehand import control
+    srv = FakeResponses([[call("bash", 1, command="printf 'one-first\\n'; sleep 0.8; printf 'one-last\\n'; sleep 0.8"),
+                          call("bash", 2, command="printf 'two-first\\n'; sleep 0.4; printf 'two-last\\n'; sleep 1.2")],
+                         [say("Both done")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        d = session.create(tmp_path, interactive=True)
+        ctl = control.Controller(d, tmp_path)
+        seen = []
+        ctl.listeners.append(seen.append)
+        assert ctl.send("run both") == "started"
+        ctl.worker.join(30)
+    finally:
+        srv.close()
+    starts = [e for e in seen if e["type"] == "tool_start"]
+    assert [e["call_id"] for e in starts] == ["call_bash_1", "call_bash_2"]
+    streams = {"call_bash_1": "", "call_bash_2": ""}
+    for e in seen:
+        if e["type"] == "tool_output":
+            streams[e["call_id"]] += e["delta"]
+    assert "one-first" in streams["call_bash_1"] and "one-last" in streams["call_bash_1"]
+    assert "two-first" in streams["call_bash_2"] and "two-last" in streams["call_bash_2"]
+    assert "two" not in streams["call_bash_1"] and "one" not in streams["call_bash_2"]
+    ends = [e for e in seen if e["type"] == "tool_end"]
+    assert [e["call_id"] for e in ends] == ["call_bash_1", "call_bash_2"]
+    assert ends[0]["output"] == "one-first\none-last" and ends[1]["output"] == "two-first\ntwo-last"
+    assert ctl.tails == {}
+
+
 def test_a_long_first_message_names_its_session_up_to_a_word_with_an_ellipsis():
     # the name a session has until it gets one of its own: cut mid-word ("...find out why and fi"), it reads as a fault
     long = "The currency conversion gives wrong numbers for EUR. Can you find out why and fix it for every currency?"

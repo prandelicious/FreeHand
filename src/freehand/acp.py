@@ -107,8 +107,8 @@ class Conversation:
         self.cancel_done.set()
         self.status = "error"
         self.not_sent = False               # the turn ended before the prompt was recorded
-        self.tool: str | None = None
-        self.output = ""
+        self.tools: dict[str, str] = {}      # call id -> ACP toolCallId
+        self.outputs: dict[str, str] = {}    # call id -> output shown so far
         self.finished: threading.Thread | None = None
         ctl.listeners.append(self.event)
 
@@ -120,18 +120,28 @@ class Conversation:
         if text:
             self.update(sessionUpdate=kind, content={"type": "text", "text": text})
 
-    def start_tool(self, event: dict[str, Any]) -> None:
-        self.tool = uuid.uuid4().hex
-        self.output = ""
+    def start_tool(self, event: dict[str, Any]) -> str:
+        call_id = str(event.get("call_id") or uuid.uuid4().hex)
+        tool = uuid.uuid4().hex
+        self.tools[call_id] = tool
+        self.outputs[call_id] = ""
         args = event.get("args") or {}
         name = event.get("name", "tool")
-        self.update(sessionUpdate="tool_call", toolCallId=self.tool, title=str(args.get("description") or name),
+        self.update(sessionUpdate="tool_call", toolCallId=tool, title=str(args.get("description") or name),
                     kind="execute" if name == "bash" else "other", status="in_progress", rawInput=args)
+        return call_id
 
-    def tool_update(self, text: str, status: str) -> None:
-        if self.tool:
-            self.update(sessionUpdate="tool_call_update", toolCallId=self.tool, status=status,
+    def tool_update(self, call_id: str, text: str, status: str) -> None:
+        tool = self.tools.get(call_id)
+        if tool:
+            self.update(sessionUpdate="tool_call_update", toolCallId=tool, status=status,
                         content=[{"type": "content", "content": {"type": "text", "text": text}}])
+
+    def fail_open_tools(self) -> None:
+        for call_id in list(self.tools):
+            self.tool_update(call_id, self.outputs.get(call_id, ""), "failed")
+        self.tools.clear()
+        self.outputs.clear()
 
     def event(self, event: dict[str, Any]) -> None:
         with self.lock:
@@ -145,13 +155,20 @@ class Conversation:
                 self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")
             elif kind == "tool_start":
                 self.start_tool(event)
-            elif kind == "tool_output" and self.tool:
-                self.output = (self.output + event.get("delta", ""))[:control.OUTPUT_MAX]
-                self.tool_update(self.output, "in_progress")
+            elif kind == "tool_output":
+                call_id = str(event.get("call_id") or "")
+                if call_id in self.tools:
+                    self.outputs[call_id] = (self.outputs.get(call_id, "") + event.get("delta", ""))[
+                        :control.OUTPUT_MAX]
+                    self.tool_update(call_id, self.outputs[call_id], "in_progress")
             elif kind == "tool_end":
-                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
-                self.tool = None
+                call_id = str(event.get("call_id") or "")
+                if call_id in self.tools:
+                    self.tool_update(call_id, event.get("output", ""), "completed" if event.get("ok") else "failed")
+                    self.tools.pop(call_id, None)
+                    self.outputs.pop(call_id, None)
             elif kind == "turn_end":
+                self.fail_open_tools()
                 self.status = event["status"]
                 # only a session another process took first ends in an error with the message handed back
                 self.not_sent = self.status == "error" and bool(event.get("not_sent"))
@@ -179,9 +196,7 @@ class Conversation:
                 with self.lock:
                     if not self.cancel_done.is_set():
                         continue
-                    if self.tool:
-                        self.tool_update(self.output, "failed")
-                        self.tool = None
+                    self.fail_open_tools()
                     reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
                                "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
                     if self.not_sent:
@@ -225,16 +240,16 @@ class Conversation:
                     self.update(sessionUpdate="user_message_chunk", content={"type": "image", "mimeType": mime,
                                                                             "data": base64.b64encode(data).decode()})
             elif kind == "tool":
-                self.start_tool(event)
-                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
-                self.tool = None
+                call_id = self.start_tool(event)
+                self.tool_update(call_id, event.get("output", ""), "completed" if event.get("ok") else "failed")
+                self.tools.pop(call_id, None)
+                self.outputs.pop(call_id, None)
 
     def close(self) -> None:
         self.cancel()
         self.ctl.closed = True
         self.ctl.suggestions.cancel()
-        if self.ctl.tail:
-            self.ctl.tail.set()
+        self.ctl.stop_tails()
         if self.finished:
             self.finished.join(10)
         self.broker.close()

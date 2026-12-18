@@ -85,7 +85,7 @@ const activityGlyph = () => {
 const desktop = window.freehandDesktop || null;
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const view = {
-  cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null,
+  cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null, tools: {},
   group: null, working: null, pendingRender: false, paced: new Set(), waiting: [], images: [], turnStart: 0,
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
@@ -935,6 +935,35 @@ function endTool(tool, data) {
   tool.box.open = data.ok === false;
 }
 
+// Tool events name their call; calls without one (older replays) share the empty slot as before.
+const toolKey = (ev) => ev.call_id == null ? "" : String(ev.call_id);
+
+function openTool(key, name, args) {
+  const tool = addTool(name, args);
+  tool.key = key;
+  view.tools[key] = tool;
+  view.tool = tool;
+  return tool;
+}
+
+function closeTool(key, ev) {
+  // A tool replayed from history has no call id; the live end that follows names the call it is for.
+  const tool = view.tools[key] || view.tools[""] || (ev.call_id == null ? view.tool : null);
+  if (!tool) return;
+  endTool(tool, ev);
+  delete view.tools[tool.key];
+  const left = Object.values(view.tools);
+  view.tool = left.length ? left[left.length - 1] : null;
+}
+
+function stopTools() {
+  for (const tool of Object.values(view.tools)) {
+    endTool(tool, { ok: false, status: "stopped", output: tool.live });
+  }
+  view.tools = {};
+  view.tool = null;
+}
+
 // A turn that is over keeps its answer in sight. Its commands and context edits fold into one line above the
 // answer, which opens on a click. A message the person sent while
 // the model worked stays in sight too, so the turn folds in a stretch on each side of it.
@@ -1158,7 +1187,9 @@ function tick() {
   const boxes = log.querySelectorAll(".turn.live > summary > .took");
   const took = boxes[boxes.length - 1];
   if (took && view.turnStart) took.textContent = duration((Date.now() - view.turnStart) / 1000);
-  if (view.tool) view.tool.status.textContent = `running · ${duration((Date.now() - view.tool.started) / 1000)}`;
+  for (const tool of Object.values(view.tools)) {
+    tool.status.textContent = `running · ${duration((Date.now() - tool.started) / 1000)}`;
+  }
 }
 setInterval(tick, 1000);
 const working = (label) => { view.label = label; tick(); };
@@ -1865,33 +1896,36 @@ function showEvent(ev) {
         closePaced(view.text);
       }
       break;
-    case "tool_start":
+    case "tool_start": {
       view.callNodes = new Set();
       closeBlocks();
-      view.tool = addTool(ev.name, ev.args);
+      const tool = openTool(toolKey(ev), ev.name, ev.args);
       // Fast commands finish before the next status tick; keep their purpose through the following model call.
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       working(toolDescription(ev.args) || "working");
       // The model edits its context with a command like any other, and the edit is only known once the command
       // has ended. A command that names the transcript is the best sign of one under way; if it was only a look,
       // the line goes away again.
-      if (/transcript\.json/.test(view.tool.command)) {
+      if (/transcript\.json/.test(tool.command)) {
         endGroup();
         view.editing = add(contextLine("The model is editing its context", "", "live"));
       }
       break;
-    case "tool_output":
-      if (view.tool) {
-        const output = view.tool.output;
+    }
+    case "tool_output": {
+      const key = toolKey(ev);
+      const tool = view.tools[key] || view.tools[""] || (ev.call_id == null ? view.tool : null);
+      if (tool) {
+        const output = tool.output;
         const follow = output.scrollHeight - output.clientHeight - output.scrollTop < 24;
-        view.tool.live = (view.tool.live + ev.delta).slice(-6000);
-        output.textContent = view.tool.live;
+        tool.live = (tool.live + ev.delta).slice(-6000);
+        output.textContent = tool.live;
         if (follow) output.scrollTop = output.scrollHeight;
       }
       break;
+    }
     case "tool_end":
-      if (view.tool) endTool(view.tool, ev);
-      view.tool = null;
+      closeTool(toolKey(ev), ev);
       working("thinking");
       if (!view.replaying) refreshChangedSoon();      // workspace overview follows files changed by commands
       break;
@@ -1989,7 +2023,7 @@ function showEvent(ev) {
         cut.after(el("div", "note", ev.kept ? "Stopped mid-reply: the model has what it wrote so far."
           : "Stopped mid-reply: the model does not keep this part, and it is gone on a reload."));
       }
-      if (view.tool) { endTool(view.tool, { ok: false, status: "stopped", output: view.tool.live }); view.tool = null; }
+      stopTools();
       endGroup();
       const good = ev.status === "replied" || ev.status === "done";
       if (!view.replaying && !Array.isArray(view.state?.queued_messages)) {
@@ -2078,14 +2112,14 @@ function withLinks(node, text) {
 
 function replay(history, busy, root) {
   Object.assign(view, { replayRoot: root, replaying: true, retry: null, callNodes: new Set(), text: null,
-    tool: null, group: null, editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
+    tool: null, tools: {}, group: null, editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
     sent: [], asked: null, clock: 0 });
   const last = history.at(-1);
   const running = busy && last?.type === "tool" && !last.done;   // opened mid-turn: this command is still going
   try {
     for (const ev of running ? history.slice(0, -1) : history) show(ev);
     closeBlocks();
-    if (running) view.tool = addTool(last.name, last.args);
+    if (running) openTool(toolKey(last), last.name, last.args);
     if (!busy) { endGroup(); foldTurn(); }
   } finally {
     view.replaying = false;
@@ -3716,7 +3750,7 @@ function clearSession(loading = false) {
   stopListening();
   clearTimeout(view.retryTimer);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null,
-    text: null, tool: null, group: null, waiting: [],
+    text: null, tool: null, tools: {}, group: null, waiting: [],
                        userMessages: new Set(), sent: [], workDescription: "" });
   bringDraft();
   setWorking(false);

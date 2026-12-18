@@ -326,7 +326,7 @@ class Controller:
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
         self.shell_cancel: threading.Event | None = None
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
-        self.tail: threading.Event | None = None          # set to stop reading the running command's output
+        self.tails: dict[str, threading.Event] = {}     # per running command by call id: set to stop its reader
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/branch
         self._turn_tools = 0                              # tools started in this turn (0 -> files unchanged)
         self.retry: dict[str, Any] | None = None
@@ -549,16 +549,18 @@ class Controller:
                 self.emit({"type": "block_end"})
         elif kind == "tool_start":
             self._turn_tools += 1
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
-            if data["name"] == "bash":
-                self.follow_output()
+            call_id = str(data.get("call_id") or "")
+            self.emit({"type": "tool_start", "call_id": call_id, "name": data["name"], "args": data["args"]})
+            if data["name"] == "bash" and data.get("output"):
+                self.follow_output(call_id, str(data["output"]))
         elif kind == "tool_end":
-            if self.tail:
-                self.tail.set()
+            call_id = str(data.get("call_id") or "")
+            self.stop_tail(call_id)
             output, ok, status = str(data["result"]), True, ""
             if data["name"] == "bash":
                 output, ok, status = ui.bash_parts(output)
-            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
+            self.emit({"type": "tool_end", "call_id": call_id, "name": data["name"], "output": clip(output),
+                       "ok": ok, "status": status})
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
@@ -580,47 +582,53 @@ class Controller:
             self._said = ""
             self.emit({"type": kind, **data})
 
-    def follow_output(self) -> None:
+    def stop_tail(self, call_id: str) -> None:
+        with self.lock:
+            stop = self.tails.pop(call_id, None)
+        if stop is not None:
+            stop.set()
+
+    def stop_tails(self) -> None:
+        """Stop reading every running command's output (the turn ended or was cancelled)."""
+        with self.lock:
+            stops = list(self.tails.values())
+            self.tails.clear()
+        for stop in stops:
+            stop.set()
+
+    def follow_output(self, call_id: str, path: str) -> None:
         """While a command runs, pass on what it prints. The runtime writes a command's output to a file of its own
-        as it comes; that file is read here, so the runtime does not have to know anybody is watching."""
-        out_dir = self.agent.out_dir
-        try:
-            before = set(os.listdir(out_dir))
-        except OSError:
+        as it comes; each call's reader reads the file its tool_start named, so a parallel batch streams separately."""
+        if not path:
             return
-        stop = self.tail = threading.Event()
+        outfile = Path(path)
+        stop = threading.Event()
+        with self.lock:
+            self.tails[call_id] = stop
 
         def read() -> None:
-            path, sent, skipped = None, 0, False
+            sent, skipped, pos = 0, False, 0
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
             while sent < OUTPUT_MAX:
                 done = stop.wait(TAIL_EVERY_S)
-                if path is None:
-                    try:
-                        new = sorted(set(os.listdir(out_dir)) - before)
-                    except OSError:
-                        new = []
-                    path = out_dir / new[-1] if new else None
-                if path is not None:
-                    try:
-                        with open(path, "rb") as f:
-                            f.seek(decoder_pos[0])
-                            raw = f.read(OUTPUT_MAX * 4)
-                    except OSError:
-                        raw = b""
-                    decoder_pos[0] += len(raw)
-                    text = decoder.decode(raw)
-                    if not skipped and "\n" in text:       # the file's first line is the command itself
-                        text, skipped = text.split("\n", 1)[1], True
-                    elif not skipped:
-                        text = ""
-                    if text and not done:
-                        sent += len(text)
-                        self.emit({"type": "tool_output", "delta": text})
+                try:
+                    with open(outfile, "rb") as f:
+                        f.seek(pos)
+                        raw = f.read(OUTPUT_MAX * 4)
+                except OSError:
+                    raw = b""
+                pos += len(raw)
+                text = decoder.decode(raw)
+                if not skipped and "\n" in text:       # the file's first line is the command itself
+                    text, skipped = text.split("\n", 1)[1], True
+                elif not skipped:
+                    text = ""
+                if text and not done:
+                    sent += len(text)
+                    self.emit({"type": "tool_output", "call_id": call_id, "delta": text})
                 if done:
                     return
 
-        decoder_pos = [0]
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
@@ -737,8 +745,7 @@ class Controller:
                     else:
                         break
         finally:
-            if self.tail:
-                self.tail.set()
+            self.stop_tails()
             with self.lock:
                 self.mine()
                 self.busy = False

@@ -627,6 +627,8 @@ class Renderer:
         self.phase: str | None = None        # thinking | writing | tool, for the live activity line
         self.phase_t0 = 0.0
         self.tool: tuple[str, dict[str, Any]] | None = None
+        self.tool_call_id: str | None = None  # the call whose start set tool and tool_file
+        self.live_tools: dict[str | None, tuple[str, dict[str, Any], str | None]] = {}
         self.title: str | None = None        # the reasoning step under way, shown in the activity line until it ends
         self.last_output: tuple[Any, str] | None = None
         self.group: Commands | None = None      # the shell commands under way (live)
@@ -886,10 +888,9 @@ class Renderer:
                         self.spinner.start("thinking")
         elif kind == "tool_start":
             self.settle()
-            self.tool_file, self._tail = data.get("output"), (None, [])
-            self.tool_start(data["name"], data["args"])
+            self.tool_start(data["name"], data["args"], data.get("call_id"), data.get("output"))
         elif kind == "tool_end":
-            self.tool_end(data["name"], data["args"], str(data["result"]))
+            self.tool_end(data["name"], data["args"], str(data["result"]), data.get("call_id"))
         elif kind == "compaction_start":
             self.spinner.start("compacting context")
         elif kind in ("compaction", "compaction_failed"):
@@ -982,8 +983,11 @@ class Renderer:
         self.c.print(self.threaded(Text(clean(text), style=style_)))
 
     def interrupted(self) -> None:
-        if self.group and self.group.calls and self.group.calls[-1]["result"] is None:
-            self.group.calls[-1]["result"] = STOPPED      # its run reads "Ran …", not "Running …", from here on
+        for c in self.group.calls if self.group else []:
+            if c["result"] is None:
+                c["result"] = STOPPED                     # its run reads "Ran …", not "Running …", from here on
+        self.live_tools.clear()
+        self.tool, self.tool_call_id, self.tool_file = None, None, None
         self.settle(finished=False)
         t = Text("Interrupted", style="err")
         t.append(" · tell the model what to do instead", style="dim")
@@ -1023,9 +1027,13 @@ class Renderer:
             t.append_text(meta)
         return t
 
-    def tool_start(self, name: str, args: dict[str, Any]) -> None:
+    def tool_start(self, name: str, args: dict[str, Any], call_id: str | None = None,
+                   output: str | None = None) -> None:
         self.close_line()
-        self.tool, self.phase, self.phase_t0 = (name, args), "tool", time.time()
+        self.tool, self.tool_call_id = (name, args), call_id
+        self.tool_file, self._tail = output, (None, [])
+        self.live_tools[call_id] = (name, args, output)
+        self.phase, self.phase_t0 = "tool", time.time()
         if self.live and name == "bash":
             g = self.group
             if g is None:
@@ -1035,7 +1043,8 @@ class Renderer:
                 if self.live_blocks:
                     self.c.print(g.block, no_wrap=True, crop=False)
                     g.printed = True
-            g.calls.append({"command": str(args.get("command", "")), "args": args, "result": None})
+            g.calls.append({"call_id": call_id, "command": str(args.get("command", "")), "args": args,
+                            "result": None})
             g.block.changed()
             return
         if self.live:
@@ -1045,15 +1054,23 @@ class Renderer:
         if name == "bash":
             self.spinner.start("running")
 
-    def tool_end(self, name: str, args: dict[str, Any], result: str) -> None:
+    def tool_end(self, name: str, args: dict[str, Any], result: str, call_id: str | None = None) -> None:
         self.spinner.stop()
-        self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
-        self.tool_file, self.heard = None, True
+        self.live_tools.pop(call_id, None)
+        if self.tool_call_id == call_id:
+            if self.live_tools:
+                last = next(reversed(self.live_tools))
+                self.tool, self.tool_call_id, self.tool_file = self.live_tools[last][:2], last, self.live_tools[last][2]
+                self._tail = (None, [])
+            else:
+                self.tool, self.tool_call_id, self.tool_file = None, None, None
+        self.phase, self.phase_t0, self.heard = "thinking", time.time(), True
         if name == "bash" and self.live and self.group:
             g = self.group
-            running = [c for c in g.calls if c["result"] is None]
-            if running:
-                running[0]["result"] = result
+            for c in g.calls:
+                if c["result"] is None and c.get("call_id") == call_id:
+                    c["result"] = result
+                    break
             body, ok, status = bash_parts(result)
             self.last_output = (Deferred(lambda: self.header(name, args, Text(status, style="dim" if ok else "err"))),
                                 result)
@@ -1087,7 +1104,7 @@ class Renderer:
         if self.expanded:
             return self.group_detail(g)
         commands = [c["command"] for c in g.calls]
-        running = bool(g.calls) and g.calls[-1]["result"] is None
+        running = any(c["result"] is None for c in g.calls)
         line = summary_text(commands, active=running)
         failed = [c for c in g.calls if c["result"] not in (None, STOPPED) and not bash_parts(c["result"])[1]]
         if not running:
@@ -1698,7 +1715,7 @@ class Interactive:
             r = self.renderer
             g = r.group
             if r.expanded and g is not None and g.block is not None and g.printed and r.tool_file \
-                    and g.calls and g.calls[-1]["result"] is None:
+                    and any(c["result"] is None for c in g.calls):
                 g.block.changed()
 
     def loop(self, patch_stdout: Any) -> int:
@@ -3295,9 +3312,11 @@ class JsonEvents:
         elif kind == "model_call":
             self.emit({"type": "model_call", "turn": data.get("turn")})
         elif kind == "tool_start":
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
+            self.emit({"type": "tool_start", "call_id": data.get("call_id"), "name": data["name"],
+                       "args": data["args"]})
         elif kind == "tool_end":
-            self.emit({"type": "tool_end", "name": data["name"], "result": str(data["result"])})
+            self.emit({"type": "tool_end", "call_id": data.get("call_id"), "name": data["name"],
+                       "result": str(data["result"])})
         elif kind == "transcript_edit":
             self.emit({"type": "context_edit", **{k: v for k, v in data.items()}})
         elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):

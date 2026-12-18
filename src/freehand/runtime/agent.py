@@ -1850,7 +1850,8 @@ class Agent:
                 args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
             else:
                 result = call.get("invalid") or invalid_arguments(name, args)
-            parsed.append({"k": k, "call": call, "name": name, "args": args, "result": result})
+            parsed.append({"k": k, "call": call, "call_id": call.get("call_id") or str(k), "name": name,
+                           "args": args, "result": result})
         batch = [r for r in parsed if r["result"] is None and r["name"] == "bash"]
         if len(batch) >= 2 and self.cfg.get("parallel_tool_calls", True):
             self._run_tools_concurrently(parsed, batch)
@@ -1861,13 +1862,13 @@ class Agent:
             if r["result"] is None:
                 r["result"] = self._run_one_tool(r["name"], r["args"], r["k"])
             self.items.append(self.provider.tool_result(r["call"].get("call_id"), r["result"]))
-            self.observe("tool_end", name=r["name"], args=r["args"], result=r["result"])
+            self.observe("tool_end", call_id=r["call_id"], name=r["name"], args=r["args"], result=r["result"])
 
     def _start_tool_event(self, r: dict[str, Any]) -> None:
         self.meta["tool_calls"] += 1
         self.journal("tool_call", tool=r["name"], args=json.dumps(r["args"], ensure_ascii=False))
         # output: where a bash command's output is being written, for a display to show it as it comes
-        self.observe("tool_start", name=r["name"], args=r["args"],
+        self.observe("tool_start", call_id=r["call_id"], name=r["name"], args=r["args"],
                      output=str(self.out_path(r["k"])) if r["result"] is None and r["name"] == "bash" else None)
 
     def _run_one_tool(self, name: str, args: dict[str, Any], k: int) -> str:
@@ -1920,7 +1921,7 @@ class Agent:
                 else:
                     r["result"] = f"unknown tool {r['name']}"
             self.items.append(self.provider.tool_result(r["call"].get("call_id"), r["result"]))
-            self.observe("tool_end", name=r["name"], args=r["args"], result=r["result"])
+            self.observe("tool_end", call_id=r["call_id"], name=r["name"], args=r["args"], result=r["result"])
 
     def _wait_all(self, jobs: list[dict[str, Any]]) -> list[tuple[int, bool, float]]:
         """Wait for every process at once. Workers touch only their own process; the main thread writes shared state."""
