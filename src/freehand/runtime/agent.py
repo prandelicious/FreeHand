@@ -21,6 +21,7 @@ Standard library only, Python 3.9+: the runtime is copied into task containers t
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import contextlib
 import errno
 import getpass
@@ -245,7 +246,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
         "max_output_tokens": "cap on output tokens per model call; null = no cap",
-        "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
+        "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run concurrently)",
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
         "workdir": "cwd of bash and the base for relative paths",
         "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
@@ -744,8 +745,8 @@ class Agent:
         self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
         self._pending_summaries: list[str] = []
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
-        self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
-        self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
+        self._cancel_lock = threading.Lock() # synchronizes cancel() with _procs / _abort registration
+        self._procs: dict[int, subprocess.Popen] = {}  # bash commands by call index, so cancel() can kill them all
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
@@ -814,8 +815,8 @@ class Agent:
         """Stop the running turn: cut the model response, kill the running command; submit() raises Cancelled."""
         with self._cancel_lock:
             self._cancel.set()
-            proc, resp, abort = self._proc, self._resp, self._abort
-        if proc is not None:
+            procs, resp, abort = list(self._procs.values()), self._resp, self._abort
+        for proc in procs:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
@@ -1534,15 +1535,27 @@ class Agent:
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
+        job, error = self._bash_start(args, k)
+        if error is not None:
+            return error
+        try:
+            rc, killed, dur = self._bash_wait(job, keepalive=True)
+        finally:
+            self._forget_proc(k)
+        return self._bash_finish(job, rc, killed, dur)
+
+    def _bash_start(self, args: dict[str, Any], k: int) -> tuple[dict[str, Any] | None, str | None]:
+        """Validate one bash call and start its process. Returns (job, None) or (None, the result text)."""
         cmd = str(args.get("command") or "")
         raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
             self.cfg.get("bash_timeout_s") or 120)
         try:
             timeout = int(float(raw_timeout))
         except (TypeError, ValueError):
-            return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
+            return None, (f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; "
+                          f"the command was not run")
         if timeout < 1 or timeout > 86400:
-            return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
+            return None, f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
         cwd = self.cfg.get("workdir") or "/app"
         Path(cwd).mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
@@ -1551,7 +1564,7 @@ class Agent:
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
-                return f"bash: blocked by hook: {blocked}"
+                return None, f"bash: blocked by hook: {blocked}"
         t1 = now()
         shell = shutil.which("bash") or shutil.which("sh") or "bash"
         with open(outfile, "wb") as f:
@@ -1560,36 +1573,54 @@ class Agent:
             argv = [shell, "-lc", cmd]
             p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, start_new_session=True, env=env)
-            with self._cancel_lock:
-                self._proc = p
-                cancelled = self._cancel.is_set()
-            if cancelled:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-            killed = False
+        with self._cancel_lock:
+            self._procs[k] = p
+            cancelled = self._cancel.is_set()
+        if cancelled:
             try:
-                rc = self._wait_command(p, timeout)
-            except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                p.wait()
-                raise
-            except subprocess.TimeoutExpired:
-                killed = True
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                rc = p.wait()
-            finally:
-                with self._cancel_lock:
-                    self._proc = None
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        return {"k": k, "p": p, "cmd": cmd, "timeout": timeout, "outfile": outfile, "t1": t1}, None
+
+    def _bash_wait(self, job: dict[str, Any], keepalive: bool) -> tuple[int, bool, float]:
+        """Block on one process. A parallel worker passes keepalive=False: the cache refresh reads shared state."""
+        p = job["p"]
+        killed = False
+        try:
+            rc = self._wait_command(p, job["timeout"]) if keepalive else p.wait(timeout=job["timeout"])
+        except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+            raise
+        except subprocess.TimeoutExpired:
+            killed = True
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            rc = p.wait()
+        return rc, killed, now() - job["t1"]
+
+    def _forget_proc(self, k: int) -> None:
+        with self._cancel_lock:
+            self._procs.pop(k, None)
+
+    def _kill_all(self) -> None:
+        with self._cancel_lock:
+            procs = list(self._procs.values())
+        for p in procs:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def _bash_finish(self, job: dict[str, Any], rc: int, killed: bool, dur: float) -> str:
         self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
-        dur = now() - t1
+        cmd, outfile, timeout = job["cmd"], job["outfile"], job["timeout"]
         if self.post_bash_hook:
             try:
                 self.post_bash_hook(cmd, rc, dur)
@@ -1808,6 +1839,101 @@ class Agent:
         self.save_transcript()
         self.save_meta()
 
+    def _run_tool_calls(self, calls: list[dict[str, Any]]) -> None:
+        """Run one response's tool calls. Two or more valid bash calls run concurrently when the config allows it."""
+        parsed: list[dict[str, Any]] = []
+        for k, call in enumerate(calls, 1):
+            name = call.get("name")
+            try:
+                args = json.loads(call.get("arguments") or "{}")
+            except json.JSONDecodeError as exc:
+                args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
+            else:
+                result = call.get("invalid") or invalid_arguments(name, args)
+            parsed.append({"k": k, "call": call, "name": name, "args": args, "result": result})
+        batch = [r for r in parsed if r["result"] is None and r["name"] == "bash"]
+        if len(batch) >= 2 and self.cfg.get("parallel_tool_calls", True):
+            self._run_tools_concurrently(parsed, batch)
+            return
+        for r in parsed:
+            self._check_cancel()
+            self._start_tool_event(r)
+            if r["result"] is None:
+                r["result"] = self._run_one_tool(r["name"], r["args"], r["k"])
+            self.items.append(self.provider.tool_result(r["call"].get("call_id"), r["result"]))
+            self.observe("tool_end", name=r["name"], args=r["args"], result=r["result"])
+
+    def _start_tool_event(self, r: dict[str, Any]) -> None:
+        self.meta["tool_calls"] += 1
+        self.journal("tool_call", tool=r["name"], args=json.dumps(r["args"], ensure_ascii=False))
+        # output: where a bash command's output is being written, for a display to show it as it comes
+        self.observe("tool_start", name=r["name"], args=r["args"],
+                     output=str(self.out_path(r["k"])) if r["result"] is None and r["name"] == "bash" else None)
+
+    def _run_one_tool(self, name: str, args: dict[str, Any], k: int) -> str:
+        try:
+            if name == "bash":
+                return self.tool_bash(args, k)
+            return f"unknown tool {name}"
+        except Cancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
+            result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
+            self.journal("tool_error", tool=name, error=result[:3000])
+            return result
+
+    def _run_tools_concurrently(self, parsed: list[dict[str, Any]], batch: list[dict[str, Any]]) -> None:
+        for r in parsed:
+            self._start_tool_event(r)
+        gate = self.tools_gate
+        while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
+            self._check_cancel()
+        jobs: dict[int, dict[str, Any]] = {}
+        try:
+            for r in batch:
+                self._check_cancel()
+                try:
+                    job, error = self._bash_start(r["args"], r["k"])
+                except Cancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001  -- one failed start must not abandon its siblings
+                    r["result"] = f"bash: the tool call failed ({exc.__class__.__name__}: {exc})"
+                    self.journal("tool_error", tool="bash", error=r["result"][:3000])
+                    continue
+                if error is not None:
+                    r["result"] = error
+                else:
+                    jobs[r["k"]] = job
+            outcomes = self._wait_all(list(jobs.values()))
+        except BaseException:
+            self._kill_all()
+            raise
+        finally:
+            for k in jobs:
+                self._forget_proc(k)
+        self._check_cancel()                   # cancel() killed the batch: the turn ends, no output is shown
+        finished = {job["k"]: o for job, o in zip(jobs.values(), outcomes)}
+        for r in parsed:
+            if r["result"] is None:
+                if r["k"] in finished:
+                    r["result"] = self._bash_finish(jobs[r["k"]], *finished[r["k"]])
+                else:
+                    r["result"] = f"unknown tool {r['name']}"
+            self.items.append(self.provider.tool_result(r["call"].get("call_id"), r["result"]))
+            self.observe("tool_end", name=r["name"], args=r["args"], result=r["result"])
+
+    def _wait_all(self, jobs: list[dict[str, Any]]) -> list[tuple[int, bool, float]]:
+        """Wait for every process at once. Workers touch only their own process; the main thread writes shared state."""
+        if not jobs:
+            return []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = [pool.submit(self._bash_wait, job, keepalive=False) for job in jobs]
+            try:
+                return [future.result() for future in futures]
+            except BaseException:
+                self._kill_all()               # __exit__ waits for the workers, so kill before leaving the block
+                raise
+
     def run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
@@ -1952,33 +2078,7 @@ class Agent:
                 self.journal("assistant", text=reply)
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
-            for k, call in enumerate(calls, 1):
-                self._check_cancel()
-                name = call.get("name")
-                try:
-                    args = json.loads(call.get("arguments") or "{}")
-                except json.JSONDecodeError as exc:
-                    args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
-                else:
-                    result = call.get("invalid") or invalid_arguments(name, args)
-                m["tool_calls"] += 1
-                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
-                # output: where a bash command's output is being written, for a display to show it as it comes
-                self.observe("tool_start", name=name, args=args,
-                             output=str(self.out_path(k)) if name == "bash" and result is None else None)
-                if result is None:
-                    try:
-                        if name == "bash":
-                            result = self.tool_bash(args, k)
-                        else:
-                            result = f"unknown tool {name}"
-                    except Cancelled:
-                        raise
-                    except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
-                        result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
-                        self.journal("tool_error", tool=name, error=result[:3000])
-                self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self.observe("tool_end", name=name, args=args, result=result)
+            self._run_tool_calls(calls)
             # The next disposable session imports the new tool output too. Keep this estimate out of billing.
             if calls and self.cfg.get("provider") == _providers.COPILOT:
                 self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])

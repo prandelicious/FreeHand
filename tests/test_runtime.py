@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import base64
 import json
+import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -432,6 +434,100 @@ def test_a_tool_that_raises_answers_the_model_instead_of_crashing(tmp_path):
     outs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
     assert outs[0].startswith("bash: the tool call failed (") and "timeout_s must be a number" in outs[1]
     assert meta(h)["status"] == "done" and meta(h)["crashes"] == 0
+
+
+def test_two_bash_calls_in_one_response_run_concurrently(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="sleep 1.5; echo one"), call("bash", 2, command="sleep 1.5; echo two")],
+        [say("ok")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url)
+        start = time.monotonic()
+        assert load_runtime(h).Agent(h).run() == 0
+        elapsed = time.monotonic() - start
+    finally:
+        srv.close()
+    assert elapsed < 2.5                                            # serial would be >= 3s
+    outs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+    assert len(outs) == 2 and "one" in outs[0] and "two" in outs[1]
+    assert "one" not in outs[1] and "two" not in outs[0]
+    assert meta(h)["bash_calls"] == 2
+
+
+def test_parallel_tool_calls_false_runs_them_one_after_another(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="sleep 1.5; echo one"), call("bash", 2, command="sleep 1.5; echo two")],
+        [say("ok")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url, parallel_tool_calls=False)
+        start = time.monotonic()
+        assert load_runtime(h).Agent(h).run() == 0
+        elapsed = time.monotonic() - start
+    finally:
+        srv.close()
+    assert elapsed >= 3
+    outs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+    assert len(outs) == 2 and "one" in outs[0] and "two" in outs[1]
+    assert meta(h)["bash_calls"] == 2
+
+
+def test_cancel_kills_every_call_in_a_parallel_batch(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="echo $$ > one.pid; sleep 30"),
+         call("bash", 2, command="echo $$ > two.pid; sleep 30")],
+        [say("ok")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        threading.Timer(1.0, agent.cancel).start()
+        with pytest.raises(mod.Cancelled):
+            agent.run()
+        assert agent._procs == {}
+    finally:
+        srv.close()
+    for name in ("one.pid", "two.pid"):
+        pid = int((tmp_path / "work" / name).read_text())
+        time.sleep(0.1)
+        assert subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode != 0
+
+
+def test_an_invalid_call_and_a_bash_call_in_one_response_keep_their_order(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="echo nope", timeout_s="soon"), call("bash", 2, command="echo yes")],
+        [say("ok")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    outs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+    assert len(outs) == 2
+    assert outs[0] == "bash: timeout_s must be a number of seconds; nothing was run"
+    assert "yes" in outs[1] and "[exit 0" in outs[1]
+    assert meta(h)["bash_calls"] == 1
+
+
+def test_a_parallel_batch_with_an_invalid_call_keeps_its_position_and_text(tmp_path):
+    srv = FakeResponses([
+        [call("view_image", 1, path="x.png"), call("bash", 2, command="echo two"),
+         call("bash", 3, command="echo three")],
+        [say("ok")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    outs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+    assert len(outs) == 3 and outs[0] == "unknown tool view_image"
+    assert "two" in outs[1] and "three" in outs[2]
+    assert meta(h)["bash_calls"] == 2
 
 
 def test_a_tool_call_left_without_a_result_is_repaired_on_resume(tmp_path):
